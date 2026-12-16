@@ -2,7 +2,12 @@
 set -euo pipefail
 set -E
 
-SCRIPT_VERSION="3.3.0"
+# Root shells started with plain `su` (or some minimal environments) lack the
+# sbin directories, which hides ufw, sshd, dpkg-divert, etc. from `command -v`.
+# `sudo` is unaffected because it uses its own secure_path.
+export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/sbin:/sbin"
+
+SCRIPT_VERSION="3.3.1"
 SCRIPT_URL="https://raw.githubusercontent.com/T1aMat/motd/refs/heads/master/scripts/install.sh"
 REPO_URL="https://github.com/T1aMat/motd/archive/refs/heads/master.tar.gz"
 
@@ -793,7 +798,12 @@ service_unit_exists() {
 service_available() {
     local service="$1"
     case "$service" in
-        ufw) command -v ufw >/dev/null 2>&1 ;;
+        ufw)
+            command -v ufw >/dev/null 2>&1 \
+                || [[ -x /usr/sbin/ufw || -x /sbin/ufw ]] \
+                || service_unit_exists ufw \
+                || package_installed ufw
+            ;;
         docker) command -v docker >/dev/null 2>&1 || service_unit_exists docker ;;
         *) service_unit_exists "$service" ;;
     esac
