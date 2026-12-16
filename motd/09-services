@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -u
 
+# ufw lives in /usr/sbin, which is missing from PATH in some root/minimal
+# environments (e.g. plain `su`, certain PAM/cron contexts).
+export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/sbin:/sbin"
+
 COLORS_FILE="${MOTD_COLORS_FILE:-/etc/update-motd.d/colors.txt}"
 CONFIG_FILE="${MOTD_CONFIG_FILE:-/etc/t1amat-motd.conf}"
 
@@ -47,12 +51,30 @@ service_label() {
     esac
 }
 
+# Prints the path to the ufw binary, or returns 1 if it is not installed.
+find_ufw() {
+    local candidate
+    candidate="$(command -v ufw 2>/dev/null || true)"
+    if [[ -n "$candidate" ]]; then
+        echo "$candidate"
+        return 0
+    fi
+    for candidate in /usr/sbin/ufw /sbin/ufw /usr/local/sbin/ufw; do
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 service_exists() {
     local service="$1"
 
     case "$service" in
         ufw)
-            command -v ufw >/dev/null 2>&1
+            find_ufw >/dev/null 2>&1 ||
+                systemctl cat ufw.service >/dev/null 2>&1
             ;;
         docker)
             command -v docker >/dev/null 2>&1 ||
@@ -69,15 +91,20 @@ service_exists() {
 }
 
 get_state() {
-    local service="$1"
+    local service="$1" ufw_bin out
 
-    if [[ "$service" == "ufw" ]] && command -v ufw >/dev/null 2>&1; then
-        if timeout 2 ufw status 2>/dev/null | grep -q '^Status: active'; then
-            echo active
-        else
-            echo inactive
+    if [[ "$service" == "ufw" ]]; then
+        if ufw_bin="$(find_ufw)"; then
+            out="$(timeout 2 "$ufw_bin" status 2>/dev/null || true)"
+            if grep -q '^Status: active' <<< "$out"; then
+                echo active
+                return 0
+            elif grep -q '^Status: inactive' <<< "$out"; then
+                echo inactive
+                return 0
+            fi
+            # No usable output (e.g. not root, timeout): fall through to systemd.
         fi
-        return 0
     fi
 
     command -v systemctl >/dev/null 2>&1 || return 1
