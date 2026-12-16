@@ -2,7 +2,7 @@
 set -euo pipefail
 set -E
 
-SCRIPT_VERSION="3.2.4"
+SCRIPT_VERSION="3.3.0"
 SCRIPT_URL="https://raw.githubusercontent.com/T1aMat/motd/refs/heads/master/scripts/install.sh"
 REPO_URL="https://github.com/T1aMat/motd/archive/refs/heads/master.tar.gz"
 
@@ -21,6 +21,55 @@ COLORS_HASH="${STATE_DIR}/colors.installed.sha256"
 LEGACY_MOTD_DIR="${STATE_DIR}/legacy-motd"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/00-t1amat-motd.conf"
 SSHD_DROPIN_HASH="${STATE_DIR}/sshd-dropin.sha256"
+
+# System MOTD isolation (keeps Ubuntu's own dynamic MOTD scripts away from ours,
+# even after package updates).
+DISABLED_DIR="/etc/update-motd.d.disabled"
+DIVERT_STATE="${STATE_DIR}/system-motd-diverts.list"
+APT_HOOK="/etc/apt/apt.conf.d/99-t1amat-motd-clean"
+DIVERTED_COUNT=0
+
+SYSTEM_MOTD_DIRS=(
+    /etc/update-motd.d
+    /usr/lib/update-motd.d
+)
+
+# Scripts shipped by Ubuntu packages that print system information / notices.
+# They are diverted even when currently absent, so a future package update
+# installs them into $DISABLED_DIR instead of back into the MOTD directory.
+SYSTEM_MOTD_SCRIPTS=(
+    10-help-text
+    10-uname
+    50-landscape-sysinfo
+    50-motd-news
+    85-fwupd
+    88-esm-announce
+    90-updates-available
+    91-contract-ua-esm-status
+    91-release-upgrade
+    92-unattended-upgrades
+    95-hwe-eol
+    97-overlayroot
+    98-fsck-at-reboot
+    98-reboot-required
+)
+
+# Files that belong to T1aMat MOTD (never touched by the isolation step).
+OWN_MOTD_FILES=(
+    00-header
+    00-t1amat-motd
+    01-last-login
+    03-uptime
+    04-load-average
+    05-memory
+    06-disk-usage
+    07-logins
+    08-processes
+    09-services
+    10-docker
+    99-footer
+    colors.txt
+)
 
 OS_FLAVOR=""
 USE_ETC_MOTD_LINK=0
@@ -307,6 +356,10 @@ parse_args() {
                 COMMAND="configure"
                 shift
                 ;;
+            isolate|fix)
+                COMMAND="isolate"
+                shift
+                ;;
             --yes|-y)
                 YES_MODE=1
                 shift
@@ -336,6 +389,7 @@ Usage:
   bash <(curl -fsSL $SCRIPT_URL) install --yes
   bash <(curl -fsSL $SCRIPT_URL) install --header "My Server"
   bash <(curl -fsSL $SCRIPT_URL) configure
+  bash <(curl -fsSL $SCRIPT_URL) isolate     # hide Ubuntu's own MOTD scripts only
   bash <(curl -fsSL $SCRIPT_URL) uninstall
   bash <(curl -fsSL $SCRIPT_URL) check
 EOF
@@ -1316,6 +1370,168 @@ restore_sshd_dropin() {
     }
 }
 
+# ---------------------------------------------------------------------------
+# System MOTD isolation
+#
+# Ubuntu packages (landscape-common, update-notifier-common, ubuntu-pro, ...)
+# ship their own scripts for /etc/update-motd.d. After an update they can show
+# up again and print "System information as of ..." under our MOTD.
+#
+# dpkg-divert tells dpkg to unpack those files into $DISABLED_DIR instead, so
+# they survive package upgrades without ever landing in the MOTD directory.
+# Known scripts are diverted even when absent right now (pre-diverted).
+# ---------------------------------------------------------------------------
+is_own_motd_file() {
+    local name="$1"
+    array_contains "$name" "${OWN_MOTD_FILES[@]}" && return 0
+    if [[ -f "$MANIFEST_FILE" ]]; then
+        awk -v p="$name" '$2 == p {found=1} END {exit !found}' "$MANIFEST_FILE" && return 0
+    fi
+    return 1
+}
+
+divert_target_for() {
+    local file="$1"
+    if [[ "$file" == /etc/update-motd.d/* ]]; then
+        printf '%s/%s' "$DISABLED_DIR" "${file##*/}"
+    else
+        printf '%s/%s' "$DISABLED_DIR" "$(printf '%s' "${file#/}" | tr / _)"
+    fi
+}
+
+record_divert() {
+    mkdir -p "$STATE_DIR"
+    if ! grep -qxF "$1" "$DIVERT_STATE" 2>/dev/null; then
+        printf '%s\n' "$1" >> "$DIVERT_STATE"
+    fi
+}
+
+divert_motd_script() {
+    local file="$1" existing=""
+    existing="$(dpkg-divert --list "$file" 2>/dev/null || true)"
+
+    if [[ -n "$existing" ]]; then
+        # Already diverted. Track it only when the diversion is a local one.
+        if [[ "$existing" == "local diversion"* ]]; then
+            record_divert "$file"
+        fi
+        return 0
+    fi
+
+    if dpkg-divert --local --rename --divert "$(divert_target_for "$file")" --add "$file" >/dev/null 2>&1; then
+        record_divert "$file"
+        DIVERTED_COUNT=$((DIVERTED_COUNT + 1))
+    else
+        warn "Could not divert $file"
+    fi
+}
+
+install_apt_hook() {
+    local list="${SYSTEM_MOTD_SCRIPTS[*]}"
+    mkdir -p /etc/apt/apt.conf.d
+    cat > "$APT_HOOK" <<EOF_HOOK
+// Managed by T1aMat MOTD
+// Safety net: strip the exec bit from known Ubuntu MOTD scripts after dpkg runs.
+DPkg::Post-Invoke { "for n in ${list}; do f=/etc/update-motd.d/\$n; [ -f \$f ] && chmod -x \$f; done; true"; };
+EOF_HOOK
+    chmod 0644 "$APT_HOOK"
+}
+
+isolate_system_motd() {
+    section "System MOTD isolation"
+
+    if [[ "$OS_FLAVOR" != "Ubuntu" ]]; then
+        info "Not Ubuntu; system MOTD isolation skipped."
+        section_end
+        return 0
+    fi
+
+    if ! command -v dpkg-divert >/dev/null 2>&1; then
+        warn "dpkg-divert not found; system MOTD isolation skipped."
+        section_end
+        return 0
+    fi
+
+    mkdir -p "$DISABLED_DIR" "$STATE_DIR"
+    DIVERTED_COUNT=0
+
+    local name dir file
+
+    # 1. Known Ubuntu scripts: divert now, even if they are not present yet.
+    for name in "${SYSTEM_MOTD_SCRIPTS[@]}"; do
+        divert_motd_script "/etc/update-motd.d/${name}"
+    done
+
+    # 2. Any other executable script owned by a package that is not ours.
+    for dir in "${SYSTEM_MOTD_DIRS[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r -d '' file; do
+            name="${file##*/}"
+            if is_own_motd_file "$name"; then
+                continue
+            fi
+            dpkg -S "$file" >/dev/null 2>&1 || continue
+            divert_motd_script "$file"
+        done < <(find "$dir" -maxdepth 1 -type f -executable -print0)
+    done
+
+    # 3. Safety net for scripts added by future updates under new names.
+    install_apt_hook
+
+    ok "Ubuntu MOTD scripts isolated (${DIVERTED_COUNT} newly diverted)."
+    ok "APT safety hook installed."
+
+    local remaining=()
+    while IFS= read -r -d '' file; do
+        remaining+=("${file##*/}")
+    done < <(find "$MOTD_DIR" -maxdepth 1 -type f -executable -print0 | sort -z)
+    if ((${#remaining[@]} > 0)); then
+        info "Executable in $MOTD_DIR: ${remaining[*]}"
+    fi
+    section_end
+}
+
+restore_system_motd() {
+    local file
+
+    if [[ -f "$APT_HOOK" ]] && grep -q 'Managed by T1aMat MOTD' "$APT_HOOK"; then
+        rm -f "$APT_HOOK"
+        ok "APT safety hook removed."
+    fi
+
+    [[ -f "$DIVERT_STATE" ]] || return 0
+    command -v dpkg-divert >/dev/null 2>&1 || return 0
+
+    while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
+        if [[ -n "$(dpkg-divert --list "$file" 2>/dev/null || true)" ]]; then
+            if ! dpkg-divert --local --rename --remove "$file" >/dev/null 2>&1; then
+                warn "Could not remove diversion for $file"
+            fi
+        fi
+    done < "$DIVERT_STATE"
+
+    rm -f "$DIVERT_STATE"
+    rmdir "$DISABLED_DIR" 2>/dev/null || true
+    ok "Ubuntu MOTD script diversions removed."
+}
+
+isolate_only() {
+    banner
+    detect_os
+    system_summary
+
+    if (( DRY_RUN )); then
+        section "Dry run"
+        say "  Would divert Ubuntu's MOTD scripts to $DISABLED_DIR."
+        say "  Would install $APT_HOOK."
+        section_end
+        return 0
+    fi
+
+    isolate_system_motd
+}
+
 restore_colors() {
     [[ -f "$COLORS_STATE" ]] || return 0
     local state current_hash saved_hash
@@ -1432,6 +1648,7 @@ install_motd() {
         say "  Would preserve user configuration."
         say "  Would configure services and MOTD order."
         say "  Would configure PrintLastLog through an SSH drop-in."
+        say "  Would isolate Ubuntu's own MOTD scripts (dpkg-divert)."
         section_end
         return 0
     fi
@@ -1473,6 +1690,9 @@ install_motd() {
 
     echo
     configure_printlastlog || warn "SSH configuration step failed; the MOTD itself is installed."
+
+    echo
+    isolate_system_motd || warn "System MOTD isolation failed; Ubuntu's own MOTD may still appear."
 
     if (( CONFIG_CREATED )) && (( ! YES_MODE )); then
         echo
@@ -1526,10 +1746,15 @@ uninstall_motd() {
         say "  Would restore MOTD modules from: $OLD_MOTD_DIR"
         say "  Would remove: $CONFIG_FILE"
         say "  Would remove: $SSHD_DROPIN when unmodified"
+        say "  Would remove Ubuntu MOTD diversions and $APT_HOOK"
         section_end
         return 0
     fi
 
+    echo
+    # Diversions must go first, so the packages' own files are moved back
+    # before the original MOTD files are restored.
+    restore_system_motd
     echo
     restore_motd
     echo
@@ -1645,6 +1870,32 @@ check_installation() {
         info "T1aMat SSH PrintLastLog drop-in is not installed."
     fi
 
+    if [[ "$OS_FLAVOR" == "Ubuntu" ]]; then
+        local stray=() sfile sname
+        while IFS= read -r -d '' sfile; do
+            sname="${sfile##*/}"
+            if is_own_motd_file "$sname"; then
+                continue
+            fi
+            stray+=("$sname")
+        done < <(find "$MOTD_DIR" -maxdepth 1 -type f -executable -print0)
+
+        if ((${#stray[@]} > 0)); then
+            warn "Foreign executable MOTD script(s): ${stray[*]}"
+            info "Run the 'isolate' command to divert them."
+            problems=$((problems + 1))
+        else
+            ok "No foreign executable MOTD scripts."
+        fi
+
+        if [[ -f "$APT_HOOK" ]]; then
+            ok "APT safety hook is installed."
+        else
+            warn "APT safety hook is missing (run 'isolate')."
+            problems=$((problems + 1))
+        fi
+    fi
+
     if (( USE_ETC_MOTD_LINK )); then
         if [[ -L /etc/motd ]] && [[ "$(readlink /etc/motd)" == "/var/run/motd" ]]; then
             ok "/etc/motd is linked to /var/run/motd."
@@ -1728,6 +1979,7 @@ main() {
         uninstall|remove) uninstall_motd ;;
         check|status) check_installation ;;
         configure) configure_motd ;;
+        isolate) isolate_only ;;
         "") show_menu ;;
     esac
 }
